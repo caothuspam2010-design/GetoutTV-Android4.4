@@ -77,7 +77,7 @@ try {
         -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($relBody))
 
     $uploadBase = ($rel.upload_url -replace '\{\?name,label\}$', '')
-    $uploadUrl = "$uploadBase?name=$([uri]::EscapeDataString($ApkFileName))"
+    $uploadUrl = $uploadBase + "?name=" + [uri]::EscapeDataString($ApkFileName)
     $uploadHeaders = @{
         Authorization  = "Bearer $token"
         "Content-Type" = "application/vnd.android.package-archive"
