@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#14171F</color>
+    <color name="primary_dark">#0A0C10</color>
+    <color name="accent">#FF9800</color>
+    <color name="accent_focus">#00E5FF</color>
+    <color name="accent_gold">#FFD54F</color>
+    <color name="badge_playing">#00E676</color>
+    <color name="text_white">#FFFFFF</color>
+    <color name="text_gray">#94A3B8</color>
+    <color name="card_bg">#161F2E</color>
+    <color name="card_focused">#0D47A1</color>
+    <color name="card_selected">#1A365D</color>
+    <color name="overlay_bg">#F00B0F19</color>
+    <color name="number_bg">#253043</color>
+    <color name="divider">#263346</color>
+    <color name="ic_launcher_background">#14171F</color>
+</resources>

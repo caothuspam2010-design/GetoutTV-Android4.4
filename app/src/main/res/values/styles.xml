@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Getout" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowBackground">#090e1a</item>
+        <item name="colorPrimary">#1e3a5f</item>
+        <item name="colorPrimaryDark">#090e1a</item>
+        <item name="colorAccent">#00e5ff</item>
+        <item name="alertDialogTheme">@style/Theme.Getout.Dialog</item>
+    </style>
+
+    <style name="Theme.Getout.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:colorBackground">#141c2b</item>
+        <item name="colorBackgroundFloating">#141c2b</item>
+        <item name="android:textColorPrimary">#ffffff</item>
+        <item name="android:textColorSecondary">#b0bec5</item>
+        <item name="colorAccent">#00e5ff</item>
+        <item name="colorControlActivated">#00e5ff</item>
+        <item name="colorControlHighlight">#3300e5ff</item>
+    </style>
+</resources>

@@ -1,0 +1,21 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# Local IDE / SDK config
+local.properties
+*.iml
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private signing keystores (keep locally, never commit to public GitHub)
+keystore/
+*.keystore
+*.jks
