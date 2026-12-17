@@ -19,17 +19,17 @@ $gradle = [regex]::Replace($gradle, 'versionCode\s+\d+', "versionCode $VersionCo
 $gradle = [regex]::Replace($gradle, 'versionName\s+"[^"]+"', "versionName `"$VersionName`"")
 Set-Content -Path $gradlePath -Value $gradle -Encoding UTF8 -NoNewline
 
-$shortTag = $Tag.TrimStart('v')
+$shortTag = ($Tag.TrimStart('v') -replace '^(\d+\.\d+).*$', '$1')
 $layoutPath = Join-Path $Root "app\src\main\res\layout\activity_main.xml"
 $layout = Get-Content $layoutPath -Raw -Encoding UTF8
 $layout = [regex]::Replace($layout, 'android:text="v[0-9.]+"', "android:text=`"v$shortTag`"")
 Set-Content -Path $layoutPath -Value $layout -Encoding UTF8 -NoNewline
 
-# 2. Build signed release APK
+# 2. Run Unit Tests & Build signed release APK
 Push-Location $Root
 try {
-    & .\gradlew.bat assembleRelease --no-daemon
-    if ($LASTEXITCODE -ne 0) { throw "Gradle build failed" }
+    & .\gradlew.bat testDebugUnitTest assembleRelease --no-daemon
+    if ($LASTEXITCODE -ne 0) { throw "Gradle test/build failed" }
 
     $builtApk = Join-Path $Root "app\build\outputs\apk\release\app-release.apk"
     $parentDir = Split-Path $Root -Parent
@@ -37,12 +37,14 @@ try {
     Copy-Item -Path $builtApk -Destination $exportedApk -Force
     Copy-Item -Path $builtApk -Destination (Join-Path $parentDir "GetOutTV-Android4.4.apk") -Force
 
-    # 3. Update version.json
+    # 3. Compute SHA-256 digest & update version.json
+    $sha256 = (Get-FileHash -Path $exportedApk -Algorithm SHA256).Hash.ToLowerInvariant()
     $apkUrl = "https://github.com/$Owner/$Repo/releases/download/$Tag/$ApkFileName"
     $verObj = [ordered]@{
         versionCode = $VersionCode
         versionName = $VersionName
         apkUrl      = $apkUrl
+        sha256      = $sha256
         changelog   = $Changelog
         forceUpdate = [bool]$ForceUpdate
     }
@@ -50,7 +52,7 @@ try {
     Set-Content -Path (Join-Path $Root "version.json") -Value $verJson -Encoding UTF8
 
     # 4. Commit & push main
-    git add app/build.gradle app/src/main/res/layout/activity_main.xml version.json
+    git add app/build.gradle app/src/main/res/layout/activity_main.xml version.json sources.json
     git commit -m "Release $Tag (versionCode $VersionCode)"
     git push origin main
 
@@ -68,7 +70,7 @@ try {
         tag_name         = $Tag
         target_commitish = "main"
         name             = "Getout TV $Tag (Android 4.4+)"
-        body             = $Changelog
+        body             = "$Changelog`n`nSHA-256: ``$sha256``"
         draft            = $false
         prerelease       = $false
     } | ConvertTo-Json -Depth 4
@@ -87,6 +89,7 @@ try {
 
     Write-Output "Published $Tag successfully! Release URL: $($rel.html_url)"
     Write-Output "APK URL: $apkUrl"
+    Write-Output "SHA-256: $sha256"
 } finally {
     Pop-Location
 }

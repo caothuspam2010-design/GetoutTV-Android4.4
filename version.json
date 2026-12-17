@@ -1,7 +1,8 @@
-{
-  "versionCode": 30,
-  "versionName": "1.7.1-Android4.4",
-  "apkUrl": "https://github.com/caothuspam2010-design/GetoutTV-Android4.4/releases/download/v1.7.1/GetOutTV-v1.7.1-Android4.4.apk",
-  "changelog": "- Thêm nút Cập nhật trực tiếp trên thanh điều hướng và trong Cài đặt\n- Tự động kiểm tra, tải về và cài đặt bản mới từ GitHub mỗi lần mở ứng dụng\n- Hỗ trợ Conscrypt BoringSSL TLS 1.3/1.2 + SmartDNS (DoH/Anycast) + HTTP/1.1 No-Proxy cho Android TV 4.4\n- Giao diện Android TV tối màu mới, mục nổi bật Đang trực tiếp, FFmpeg Audio (AC3/DTS) và tối ưu 1GB RAM",
-  "forceUpdate": false
+﻿{
+    "versionCode":  35,
+    "versionName":  "2.0.0-Android4.4",
+    "apkUrl":  "https://github.com/caothuspam2010-design/GetoutTV-Android4.4/releases/download/v2.0.0/GetOutTV-v2.0.0-Android4.4.apk",
+    "sha256":  "2c8cd0acbd6a8b0653e0e6a433757437142513ee5e127ceda7ee30f14105ef8a",
+    "changelog":  "- Player Pro: Drawer chọn trận nhanh ngay khi đang xem, đổi tỉ lệ màn hình (FIT/FILL/ZOOM) \u0026 chọn chất lượng (Auto/1080p/720p/480p/360p)\n- Lọc môn thể thao (Bóng đá, Bóng rổ, Bóng chuyền, eSports) \u0026 lịch sử Xem gần đây\n- Nguồn kênh động từ GitHub (sources.json) + hỗ trợ gắn link M3U cá nhân + Smart Failover 5 phút\n- Bảo mật OTA chuẩn HTTPS (tích hợp 8 Root CA cho Android 4.4) + kiểm tra SHA-256 APK\n- Tái cấu trúc gọn mã nguồn, bật shrinkResources giảm dung lượng APK và bổ sung Unit Test + GitHub Actions CI",
+    "forceUpdate":  false
 }

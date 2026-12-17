@@ -1,16 +1,13 @@
 package com.linor.vn.getout.network;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.util.Log;
+
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.linor.vn.getout.model.Channel;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
+
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.Proxy;
@@ -24,8 +21,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import okhttp3.Call;
-import okhttp3.Callback;
+
 import okhttp3.ConnectionPool;
 import okhttp3.Dns;
 import okhttp3.OkHttpClient;
@@ -33,26 +29,37 @@ import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.Response;
 
-public class ApiClient {
+/**
+ * Centralized OkHttp + SmartDNS factory for Android TV 4.4 KitKat+.
+ * - Streaming clients (getOkHttpClient / getFallbackOkHttpClient): relaxed TLS for live media CDNs.
+ * - Verified OTA clients (getSecureOkHttpClient / getSecureFallbackOkHttpClient): strict TLS certificate
+ *   & hostname validation backed by System CAs + bundled modern Root CAs (ota_root_cas.pem).
+ */
+public final class ApiClient {
 
-    private static final String DEFAULT_SERVER = "https://tv.launchpad2.app";
-    private static final String PREF_NAME = "watchtv_prefs";
-    private static final String KEY_CACHE_M3U = "cached_m3u";
-    private static final String KEY_LAST_CODE = "last_code";
-
-    private final OkHttpClient httpClient;
-    private final Context context;
+    private static Context appContext;
     private static OkHttpClient sharedHttpClient;
     private static OkHttpClient fallbackHttpClient;
+    private static OkHttpClient secureHttpClient;
+    private static OkHttpClient secureFallbackHttpClient;
     private static OkHttpClient dohHttpClient;
 
     private static final long DOH_CACHE_TTL_MS = 5 * 60 * 1000L;
     private static final ConcurrentHashMap<String, DnsCacheEntry> DOH_CACHE = new ConcurrentHashMap<>();
-    private static final String[] DOH_ENDPOINTS = new String[] {
+    private static final String[] DOH_ENDPOINTS = new String[]{
             "https://1.1.1.1/dns-query?name=%s&type=A",
             "https://1.0.0.1/dns-query?name=%s&type=A",
             "https://8.8.8.8/resolve?name=%s&type=A"
     };
+
+    private ApiClient() {
+    }
+
+    public static synchronized void init(Context context) {
+        if (context != null) {
+            appContext = context.getApplicationContext();
+        }
+    }
 
     private static final class DnsCacheEntry {
         final List<InetAddress> addresses;
@@ -103,7 +110,6 @@ public class ApiClient {
                 throw new UnknownHostException("Unable to resolve local host: " + hostname);
             }
 
-            // System DNS failed or returned poisoned 127.0.0.1/0.0.0.0 -> check DoH cache & DoH servers
             DnsCacheEntry cached = DOH_CACHE.get(hostLower);
             long now = System.currentTimeMillis();
             if (cached != null && now < cached.expiresAt && !cached.addresses.isEmpty()) {
@@ -117,7 +123,6 @@ public class ApiClient {
                 return appendPlaylistFallbackIps(hostname, hostLower, dohResolved);
             }
 
-            // Emergency fallback for primary playlist hosts if ISP blocks both UDP DNS and DoH IPs
             List<InetAddress> emergency = getEmergencyPlaylistIps(hostname, hostLower);
             if (!emergency.isEmpty()) {
                 Log.w("GetOutDNS", "Using emergency Cloudflare IP pool for " + hostLower);
@@ -245,34 +250,29 @@ public class ApiClient {
         return ips;
     }
 
-    private static OkHttpClient.Builder createBaseBuilder() {
-        OkHttpClient.Builder builder = new OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .connectionPool(new ConnectionPool(5, 30, TimeUnit.SECONDS))
-                .dns(SMART_DNS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .retryOnConnectionFailure(true);
-        return TLSSocketFactory.enableTls12(builder);
-    }
-
     public static synchronized OkHttpClient getOkHttpClient() {
         if (sharedHttpClient == null) {
-            sharedHttpClient = createBaseBuilder().build();
+            OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                    .connectTimeout(7, TimeUnit.SECONDS)
+                    .readTimeout(12, TimeUnit.SECONDS)
+                    .connectionPool(new ConnectionPool(5, 30, TimeUnit.SECONDS))
+                    .dns(SMART_DNS)
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .retryOnConnectionFailure(true);
+            sharedHttpClient = TLSSocketFactory.enableTls12(builder).build();
         }
         return sharedHttpClient;
     }
 
     /**
      * Streaming fallback OkHttp client: forces HTTP/1.1 + Proxy.NO_PROXY while keeping SmartDNS + Conscrypt TLS.
-     * Fixes Android TV broken Wi-Fi HTTP proxy configs and HLS CDNs that reset HTTP/2 connections.
      */
     public static synchronized OkHttpClient getFallbackOkHttpClient() {
         if (fallbackHttpClient == null) {
             OkHttpClient.Builder builder = new OkHttpClient.Builder()
-                    .connectTimeout(8, TimeUnit.SECONDS)
-                    .readTimeout(12, TimeUnit.SECONDS)
+                    .connectTimeout(6, TimeUnit.SECONDS)
+                    .readTimeout(10, TimeUnit.SECONDS)
                     .connectionPool(new ConnectionPool(4, 20, TimeUnit.SECONDS))
                     .dns(SMART_DNS)
                     .proxy(Proxy.NO_PROXY)
@@ -285,150 +285,41 @@ public class ApiClient {
         return fallbackHttpClient;
     }
 
-    public interface ChannelCallback {
-        void onSuccess(List<Channel> channels);
-        void onError(String message);
-    }
-
-    public ApiClient(Context context) {
-        this.context = context.getApplicationContext();
-        this.httpClient = createBaseBuilder().build();
-    }
-
-    public OkHttpClient getHttpClient() {
-        return httpClient;
-    }
-
-    public void loadChannels(String codeOrUrl, final ChannelCallback callback) {
-        final List<Channel> initialChannels = getCachedChannels();
-        if (!initialChannels.isEmpty()) {
-            callback.onSuccess(initialChannels);
+    /**
+     * Verified HTTPS OkHttp client for GitHub OTA updates & remote configs (strict cert + hostname check).
+     */
+    public static synchronized OkHttpClient getSecureOkHttpClient() {
+        if (secureHttpClient == null) {
+            OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .connectionPool(new ConnectionPool(4, 30, TimeUnit.SECONDS))
+                    .dns(SMART_DNS)
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .retryOnConnectionFailure(true);
+            secureHttpClient = TLSSocketFactory.enableVerifiedTls12(builder, appContext).build();
         }
+        return secureHttpClient;
+    }
 
-        final String input = (codeOrUrl != null && !codeOrUrl.trim().isEmpty()) ? codeOrUrl.trim() : "000000";
-
-        // If it's a direct URL
-        if (input.startsWith("http://") || input.startsWith("https://")) {
-            fetchM3uContent(input, callback, initialChannels.isEmpty());
-            return;
+    /**
+     * Verified HTTPS fallback client (HTTP/1.1 + Proxy.NO_PROXY) for GitHub OTA on TV boxes with broken proxy settings.
+     */
+    public static synchronized OkHttpClient getSecureFallbackOkHttpClient() {
+        if (secureFallbackHttpClient == null) {
+            OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .connectionPool(new ConnectionPool(4, 20, TimeUnit.SECONDS))
+                    .dns(SMART_DNS)
+                    .proxy(Proxy.NO_PROXY)
+                    .protocols(Collections.singletonList(Protocol.HTTP_1_1))
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .retryOnConnectionFailure(true);
+            secureFallbackHttpClient = TLSSocketFactory.enableVerifiedTls12(builder, appContext).build();
         }
-
-        // Auto connect and fetch playlist from tv.launchpad2.app/code/000000
-        String apiUrl = DEFAULT_SERVER + "/code/" + input.toUpperCase(Locale.ROOT) + "?type=iptv&region=VN";
-        Request request = new Request.Builder()
-                .url(apiUrl)
-                .header("User-Agent", "LaunchPadTV/1.0.8 (Android)")
-                .build();
-
-        httpClient.newCall(request).enqueue(new Callback() {
-            @Override
-            public void onFailure(Call call, IOException e) {
-                if (initialChannels.isEmpty()) {
-                    callback.onError("Lỗi kết nối máy chủ: " + e.getMessage());
-                }
-            }
-
-            @Override
-            public void onResponse(Call call, Response response) throws IOException {
-                if (!response.isSuccessful()) {
-                    if (initialChannels.isEmpty()) {
-                        callback.onError("Máy chủ bận (HTTP " + response.code() + ")");
-                    }
-                    return;
-                }
-
-                String jsonStr = response.body() != null ? response.body().string() : "";
-                try {
-                    JsonObject jsonObject = new JsonParser().parse(jsonStr).getAsJsonObject();
-                    if (jsonObject.has("url")) {
-                        String playlistUrl = jsonObject.get("url").getAsString();
-                        fetchM3uContent(playlistUrl, callback, initialChannels.isEmpty());
-                    } else if (initialChannels.isEmpty()) {
-                        callback.onError("Không tìm thấy đường dẫn danh sách kênh");
-                    }
-                } catch (Exception e) {
-                    if (initialChannels.isEmpty()) {
-                        callback.onError("Lỗi phân tích dữ liệu: " + e.getMessage());
-                    }
-                }
-            }
-        });
-    }
-
-    private void fetchM3uContent(String url, final ChannelCallback callback, final boolean notifyOnError) {
-        Request request = new Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0 (SMART-TV; LINUX; Tizen 10.0)")
-                .build();
-
-        httpClient.newCall(request).enqueue(new Callback() {
-            @Override
-            public void onFailure(Call call, IOException e) {
-                if (notifyOnError) {
-                    callback.onError("Lỗi tải playlist M3U: " + e.getMessage());
-                }
-            }
-
-            @Override
-            public void onResponse(Call call, Response response) throws IOException {
-                if (!response.isSuccessful()) {
-                    if (notifyOnError) {
-                        callback.onError("Không tải được playlist (HTTP " + response.code() + ")");
-                    }
-                    return;
-                }
-
-                String m3uContent = response.body() != null ? response.body().string() : "";
-                if (m3uContent.length() > 50) {
-                    saveM3uCache(m3uContent);
-                }
-
-                List<Channel> channels = M3uParser.parse(m3uContent);
-                if (!channels.isEmpty()) {
-                    callback.onSuccess(channels);
-                } else if (notifyOnError) {
-                    callback.onError("Playlist không có kênh nào khả dụng");
-                }
-            }
-        });
-    }
-
-    private void saveM3uCache(String content) {
-        SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        sp.edit().putString(KEY_CACHE_M3U, content).apply();
-    }
-
-    public void clearAllChannels() {
-        SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        sp.edit().clear().apply();
-    }
-
-    public List<Channel> getCachedChannels() {
-        SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        String cached = sp.getString(KEY_CACHE_M3U, null);
-        if (cached != null && !cached.trim().isEmpty()) {
-            List<Channel> list = M3uParser.parse(cached);
-            if (!list.isEmpty()) {
-                return list;
-            }
-        }
-        return loadAssetChannels();
-    }
-
-    public List<Channel> loadAssetChannels() {
-        try (InputStream is = context.getAssets().open("default_channels.m3u");
-             ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
-            int nRead;
-            byte[] data = new byte[8192];
-            while ((nRead = is.read(data, 0, data.length)) != -1) {
-                buffer.write(data, 0, nRead);
-            }
-            buffer.flush();
-            String m3u = new String(buffer.toByteArray(), "UTF-8");
-            return M3uParser.parse(m3u);
-        } catch (Exception e) {
-            e.printStackTrace();
-            return new ArrayList<>();
-        }
+        return secureFallbackHttpClient;
     }
 }

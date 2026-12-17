@@ -52,6 +52,8 @@ public class GetOutApplication extends MultiDexApplication {
             android.util.Log.w("GetOutTLS", "Conscrypt unavailable: " + t.getMessage());
         }
 
+        com.linor.vn.getout.network.ApiClient.init(this);
+
         try {
             com.linor.vn.getout.network.TLSSocketFactory factory = new com.linor.vn.getout.network.TLSSocketFactory();
             javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(factory);

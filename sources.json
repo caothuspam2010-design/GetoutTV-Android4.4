@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-17",
+  "sources": [
+    {
+      "label": "thethao9",
+      "urls": [
+        "http://9.thethao9.workers.dev/",
+        "https://9.thethao9.workers.dev/"
+      ]
+    },
+    {
+      "label": "thtt.pages.dev",
+      "urls": [
+        "https://thtt.pages.dev/tttt.m3u",
+        "http://thtt.pages.dev/tttt.m3u"
+      ]
+    }
+  ]
+}

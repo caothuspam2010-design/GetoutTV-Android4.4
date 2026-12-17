@@ -103,7 +103,7 @@ public class MatchAdapter extends RecyclerView.Adapter<MatchAdapter.MatchViewHol
         int svCount = Math.max(1, item.getStreamSources().size());
         holder.tvServerBadge.setText(svCount + " SV");
 
-        int fallbackRes = item.isFootball() ? R.drawable.soccerball : R.drawable.television;
+        int fallbackRes = getSportFallbackIcon(item);
         String logoUrl = pickLogoUrl(item);
         if (isHttpUrl(logoUrl)) {
             Glide.with(holder.itemView.getContext())
@@ -125,6 +125,16 @@ public class MatchAdapter extends RecyclerView.Adapter<MatchAdapter.MatchViewHol
         float scale = holder.itemView.hasFocus() ? 1.05f : 1.0f;
         holder.itemView.setScaleX(scale);
         holder.itemView.setScaleY(scale);
+    }
+
+    private static int getSportFallbackIcon(MatchItem item) {
+        if (!item.isFootball()) return R.drawable.television;
+        String sport = item.getSportType();
+        if (MatchItem.SPORT_BASKETBALL.equals(sport)) return R.drawable.basketball;
+        if (MatchItem.SPORT_VOLLEYBALL.equals(sport)) return R.drawable.volleyball;
+        if (MatchItem.SPORT_ESPORTS.equals(sport)) return R.drawable.game;
+        if (MatchItem.SPORT_OTHER.equals(sport)) return R.drawable.tennis;
+        return R.drawable.soccerball;
     }
 
     private static String pickLogoUrl(MatchItem item) {

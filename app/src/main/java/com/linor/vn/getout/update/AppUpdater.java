@@ -27,6 +27,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,8 +42,8 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /**
- * GitHub OTA Auto-Updater compatible with Android TV 4.4 KitKat (API 19) through Android 14+.
- * Uses OkHttp + Conscrypt BoringSSL TLS 1.3/1.2 + SmartDNS so GitHub HTTPS works on KitKat boxes.
+ * Verified GitHub OTA Auto-Updater compatible with Android TV 4.4 KitKat (API 19) through Android 14+.
+ * Uses strict verified Conscrypt TLS (System CAs + bundled modern Root CAs) and optional SHA-256 verification.
  */
 public final class AppUpdater {
     private static final String TAG = "GetoutUpdater";
@@ -70,6 +71,8 @@ public final class AppUpdater {
         @NonNull
         public final String changelog;
         public final boolean forceUpdate;
+        @NonNull
+        public final String sha256;
 
         public UpdateInfo(
                 int versionCode,
@@ -77,11 +80,22 @@ public final class AppUpdater {
                 @NonNull String apkUrl,
                 @NonNull String changelog,
                 boolean forceUpdate) {
+            this(versionCode, versionName, apkUrl, changelog, forceUpdate, "");
+        }
+
+        public UpdateInfo(
+                int versionCode,
+                @NonNull String versionName,
+                @NonNull String apkUrl,
+                @NonNull String changelog,
+                boolean forceUpdate,
+                @NonNull String sha256) {
             this.versionCode = versionCode;
             this.versionName = versionName;
             this.apkUrl = apkUrl;
             this.changelog = changelog;
             this.forceUpdate = forceUpdate;
+            this.sha256 = sha256.trim().toLowerCase(Locale.ROOT);
         }
 
         public boolean isNewerThan(int currentVersionCode, @Nullable String currentVersionName) {
@@ -126,9 +140,9 @@ public final class AppUpdater {
                 String lastError = "Không thể kết nối tới GitHub";
                 long ts = System.currentTimeMillis();
 
-                // 1. Primary: raw.githubusercontent.com/main/version.json (cache-busted)
+                // 1. Primary: raw.githubusercontent.com/main/version.json (verified TLS + cache-busted)
                 try {
-                    String json = fetchTextWithFallback(VERSION_JSON_RAW_URL + "?t=" + ts);
+                    String json = fetchTextVerified(VERSION_JSON_RAW_URL + "?t=" + ts);
                     UpdateInfo info = parseVersionJson(json);
                     if (info != null) {
                         postCheckResult(callback, info);
@@ -141,7 +155,7 @@ public final class AppUpdater {
 
                 // 2. Fallback CDN: jsDelivr mirror of version.json
                 try {
-                    String json = fetchTextWithFallback(VERSION_JSON_CDN_URL);
+                    String json = fetchTextVerified(VERSION_JSON_CDN_URL);
                     UpdateInfo info = parseVersionJson(json);
                     if (info != null) {
                         postCheckResult(callback, info);
@@ -152,9 +166,9 @@ public final class AppUpdater {
                     Log.w(TAG, "jsDelivr version.json check failed: " + lastError);
                 }
 
-                // 3. Fallback: GitHub Releases latest API (works even if only a GitHub Release was published)
+                // 3. Fallback: GitHub Releases latest API
                 try {
-                    String json = fetchTextWithFallback(GITHUB_LATEST_RELEASE_API);
+                    String json = fetchTextVerified(GITHUB_LATEST_RELEASE_API);
                     UpdateInfo info = parseGitHubReleaseJson(json);
                     if (info != null) {
                         postCheckResult(callback, info);
@@ -174,6 +188,14 @@ public final class AppUpdater {
             @NonNull Context context,
             @NonNull final String apkUrl,
             @NonNull final DownloadCallback callback) {
+        downloadApk(context, apkUrl, "", callback);
+    }
+
+    public void downloadApk(
+            @NonNull Context context,
+            @NonNull final String apkUrl,
+            @Nullable final String expectedSha256,
+            @NonNull final DownloadCallback callback) {
         cancelDownload();
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
         downloadCancelFlag = cancelFlag;
@@ -184,11 +206,14 @@ public final class AppUpdater {
             public void run() {
                 File partFile = null;
                 try {
+                    if (!apkUrl.startsWith("https://")) {
+                        throw new IOException("Chỉ cho phép tải bản cập nhật qua HTTPS an toàn");
+                    }
+
                     File dir = resolveUpdatesDir(appContext);
                     if (!dir.exists() && !dir.mkdirs()) {
                         throw new IOException("Không tạo được thư mục tải bản cập nhật");
                     }
-                    // On Android 4.4-6.0, ensure external/cache updates dir is traversable by PackageInstaller
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
                         //noinspection ResultOfMethodCallIgnored
                         dir.setExecutable(true, false);
@@ -205,12 +230,11 @@ public final class AppUpdater {
 
                     IOException lastIo = null;
                     boolean ok = false;
-                    // Try primary OkHttp first, then HTTP/1.1 + NO_PROXY fallback OkHttp
                     for (int attempt = 0; attempt < 2 && !ok; attempt++) {
                         if (cancelFlag.get()) return;
                         OkHttpClient baseClient = (attempt == 0)
-                                ? ApiClient.getOkHttpClient()
-                                : ApiClient.getFallbackOkHttpClient();
+                                ? ApiClient.getSecureOkHttpClient()
+                                : ApiClient.getSecureFallbackOkHttpClient();
                         OkHttpClient dlClient = baseClient.newBuilder()
                                 .connectTimeout(15, TimeUnit.SECONDS)
                                 .readTimeout(45, TimeUnit.SECONDS)
@@ -259,8 +283,17 @@ public final class AppUpdater {
                                 continue;
                             }
                             if (!verifyDownloadedApk(appContext, partFile)) {
-                                lastIo = new IOException("File APK tải về bị lỗi hoặc không hợp lệ");
+                                lastIo = new IOException("File APK tải về bị lỗi hoặc sai gói ứng dụng");
                                 continue;
+                            }
+                            if (expectedSha256 != null && !expectedSha256.trim().isEmpty()) {
+                                String actualSha = computeFileSha256(partFile);
+                                if (!matchesExpectedSha256(actualSha, expectedSha256)) {
+                                    Log.e(TAG, "APK SHA-256 mismatch! expected=" + expectedSha256 + " actual=" + actualSha);
+                                    lastIo = new IOException("Mã kiểm tra SHA-256 không khớp (file APK có thể bị lỗi/giả mạo)");
+                                    continue;
+                                }
+                                Log.i(TAG, "APK SHA-256 verified: " + actualSha);
                             }
 
                             if (finalFile.exists()) {
@@ -289,7 +322,7 @@ public final class AppUpdater {
                             });
                         } catch (IOException ioe) {
                             lastIo = ioe;
-                            Log.w(TAG, "APK download attempt " + (attempt + 1) + " failed: " + ioe.getMessage());
+                            Log.w(TAG, "Verified APK download attempt " + (attempt + 1) + " failed: " + ioe.getMessage());
                         }
                     }
 
@@ -330,10 +363,6 @@ public final class AppUpdater {
         mainHandler.removeCallbacksAndMessages(null);
     }
 
-    /**
-     * Launches Android PackageInstaller for the downloaded APK.
-     * Returns true if install screen was opened; returns false if Android 8+ unknown-sources permission screen was opened first.
-     */
     public static boolean installApk(@NonNull Activity activity, @NonNull File apkFile) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!activity.getPackageManager().canRequestPackageInstalls()) {
@@ -377,10 +406,11 @@ public final class AppUpdater {
             String apkUrl = obj.optString("apkUrl", "").trim();
             String changelog = obj.optString("changelog", "").trim();
             boolean forceUpdate = obj.optBoolean("forceUpdate", false);
+            String sha256 = obj.optString("sha256", "").trim();
             if (versionCode <= 0 || versionName.isEmpty() || apkUrl.isEmpty()) {
                 return null;
             }
-            return new UpdateInfo(versionCode, versionName, apkUrl, changelog, forceUpdate);
+            return new UpdateInfo(versionCode, versionName, apkUrl, changelog, forceUpdate, sha256);
         } catch (Exception e) {
             return null;
         }
@@ -413,13 +443,45 @@ public final class AppUpdater {
                 return null;
             }
             String cleanVer = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
-            return new UpdateInfo(0, cleanVer, apkUrl, body, false);
+            return new UpdateInfo(0, cleanVer, apkUrl, body, false, "");
         } catch (Exception e) {
             return null;
         }
     }
 
-    private static int compareSemVer(@Nullable String remote, @Nullable String current) {
+    @NonNull
+    public static String computeFileSha256(@NonNull File file) throws IOException {
+        try (FileInputStream fis = new FileInputStream(file)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                md.update(buf, 0, n);
+            }
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+            }
+            return sb.toString();
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (Exception e) {
+            throw new IOException("Không tính được SHA-256", e);
+        }
+    }
+
+    public static boolean matchesExpectedSha256(@Nullable String actualHex, @Nullable String expectedHex) {
+        if (expectedHex == null || expectedHex.trim().isEmpty()) {
+            return true;
+        }
+        if (actualHex == null || actualHex.trim().isEmpty()) {
+            return false;
+        }
+        return actualHex.trim().equalsIgnoreCase(expectedHex.trim());
+    }
+
+    static int compareSemVer(@Nullable String remote, @Nullable String current) {
         int[] r = parseSemVerParts(remote);
         int[] c = parseSemVerParts(current);
         for (int i = 0; i < 3; i++) {
@@ -451,12 +513,12 @@ public final class AppUpdater {
         return parts;
     }
 
-    private String fetchTextWithFallback(String url) throws IOException {
+    private String fetchTextVerified(String url) throws IOException {
         IOException lastIo = null;
         for (int attempt = 0; attempt < 2; attempt++) {
             OkHttpClient base = (attempt == 0)
-                    ? ApiClient.getOkHttpClient()
-                    : ApiClient.getFallbackOkHttpClient();
+                    ? ApiClient.getSecureOkHttpClient()
+                    : ApiClient.getSecureFallbackOkHttpClient();
             OkHttpClient client = base.newBuilder()
                     .connectTimeout(8, TimeUnit.SECONDS)
                     .readTimeout(12, TimeUnit.SECONDS)
@@ -483,7 +545,6 @@ public final class AppUpdater {
         if (file == null || !file.exists() || file.length() < MIN_VALID_APK_BYTES) {
             return false;
         }
-        // Check ZIP/APK header magic bytes: PK\x03\x04
         byte[] header = new byte[4];
         try (FileInputStream fis = new FileInputStream(file)) {
             if (fis.read(header) != 4

@@ -5,6 +5,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class MatchItem implements Serializable {
+    public static final String SPORT_FOOTBALL = "football";
+    public static final String SPORT_BASKETBALL = "basketball";
+    public static final String SPORT_VOLLEYBALL = "volleyball";
+    public static final String SPORT_ESPORTS = "esports";
+    public static final String SPORT_OTHER = "other";
+
     private String id;
     private String title;
     private String subtitle;
@@ -12,6 +18,7 @@ public class MatchItem implements Serializable {
     private boolean isLive;
     private boolean isUpcomingSoon;
     private boolean isFootball;
+    private String sportType = SPORT_FOOTBALL;
     private String team1Name;
     private String team2Name;
     private String team1Logo;
@@ -117,6 +124,14 @@ public class MatchItem implements Serializable {
 
     public void setFootball(boolean football) {
         isFootball = football;
+    }
+
+    public String getSportType() {
+        return (sportType != null && !sportType.isEmpty()) ? sportType : SPORT_FOOTBALL;
+    }
+
+    public void setSportType(String sportType) {
+        this.sportType = (sportType != null && !sportType.isEmpty()) ? sportType : SPORT_FOOTBALL;
     }
 
     public String getTeam1Name() {

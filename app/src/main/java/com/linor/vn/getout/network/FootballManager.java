@@ -7,11 +7,19 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
 import com.linor.vn.getout.model.Channel;
 import com.linor.vn.getout.model.MatchItem;
 import com.linor.vn.getout.model.SectionItem;
 import com.linor.vn.getout.model.StreamSource;
+import com.linor.vn.getout.update.AppUpdater;
+import com.linor.vn.getout.util.AppPreferences;
 import com.linor.vn.getout.util.FavoritesManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -23,6 +31,7 @@ import java.net.Proxy;
 import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
@@ -49,22 +58,29 @@ import okhttp3.Response;
 public class FootballManager {
     private static final String TAG = "FootballManager";
     private static final String CACHE_FILE_PREFIX = "m3u_pl_";
+    private static final String SOURCES_CACHE_FILE = "remote_sources.json";
     private static final long MEMORY_CACHE_TTL_MS = 90_000L;
+    private static final long SOURCES_TTL_MS = 30L * 60 * 1000L;
     private static final long STALE_LIVE_THRESHOLD_MS = 3L * 24 * 60 * 60 * 1000L;
     private static final long HALF_YEAR_MS = 180L * 24 * 60 * 60 * 1000L;
     private static final int MAX_SPOTLIGHT_LIVE = 25;
 
-    private static final String[][] FOOTBALL_M3U_CANDIDATES = new String[][]{
-            new String[]{"http://9.thethao9.workers.dev/", "https://9.thethao9.workers.dev/"},
-            new String[]{"https://thtt.pages.dev/tttt.m3u", "http://thtt.pages.dev/tttt.m3u"}
-    };
-
-    private static final String[] FOOTBALL_SOURCE_LABELS = new String[]{
-            "thethao9",
-            "thtt.pages.dev"
-    };
+    private static final String REMOTE_SOURCES_RAW_URL =
+            "https://raw.githubusercontent.com/" + AppUpdater.GITHUB_OWNER + "/" + AppUpdater.GITHUB_REPO + "/main/sources.json";
+    private static final String REMOTE_SOURCES_CDN_URL =
+            "https://cdn.jsdelivr.net/gh/" + AppUpdater.GITHUB_OWNER + "/" + AppUpdater.GITHUB_REPO + "@main/sources.json";
 
     private static final String UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    public static final class PlaylistSourceConfig {
+        public final String label;
+        public final List<String> urls;
+
+        public PlaylistSourceConfig(String label, List<String> urls) {
+            this.label = label != null ? label : "Source";
+            this.urls = urls != null ? urls : new ArrayList<String>();
+        }
+    }
 
     public interface OnDataLoadedListener {
         void onDataLoaded(List<SectionItem> sections);
@@ -89,10 +105,13 @@ public class FootballManager {
     private Map<String, List<MatchItem>> cachedGrouped = new LinkedHashMap<>();
     private List<MatchItem> cachedAllMatches = new ArrayList<>();
     private long lastFetchMillis = 0L;
+    private List<PlaylistSourceConfig> cachedRemoteSources = null;
+    private long lastSourcesFetchMillis = 0L;
+    private volatile String activeSourcesSummary = "Mặc định";
 
     private FootballManager() {
         this.httpClient = ApiClient.getOkHttpClient();
-        this.ioExecutor = Executors.newFixedThreadPool(3, new ThreadFactory() {
+        this.ioExecutor = Executors.newFixedThreadPool(4, new ThreadFactory() {
             private int idx = 1;
 
             @Override
@@ -111,32 +130,77 @@ public class FootballManager {
         return instance;
     }
 
+    public String getActiveSourcesSummary() {
+        return activeSourcesSummary;
+    }
+
+    public void clearCache(@Nullable Context context) {
+        synchronized (cacheLock) {
+            cachedGrouped = new LinkedHashMap<>();
+            cachedAllMatches = new ArrayList<>();
+            lastFetchMillis = 0L;
+            cachedRemoteSources = null;
+            lastSourcesFetchMillis = 0L;
+        }
+        if (context != null) {
+            try {
+                File cacheDir = context.getApplicationContext().getCacheDir();
+                File[] files = cacheDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        String n = f.getName();
+                        if (n.startsWith(CACHE_FILE_PREFIX) || SOURCES_CACHE_FILE.equals(n)) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     public void loadSections(Context context, int tabType, OnDataLoadedListener listener) {
-        loadSections(context, tabType, false, listener);
+        loadSections(context, tabType, null, false, listener);
+    }
+
+    public void loadSections(Context context, int tabType, boolean forceRefresh, OnDataLoadedListener listener) {
+        loadSections(context, tabType, null, forceRefresh, listener);
     }
 
     /**
-     * Loads football matches from the 2 configured M3U sources with 90s memory cache + offline disk cache.
+     * Loads matches from dynamic GitHub sources.json + optional user custom M3U URL,
+     * with 90s memory cache, sport filtering, and offline disk cache.
      */
-    public void loadSections(final Context context, final int tabType, final boolean forceRefresh, final OnDataLoadedListener listener) {
+    public void loadSections(final Context context,
+                             final int tabType,
+                             @Nullable final String sportFilter,
+                             final boolean forceRefresh,
+                             final OnDataLoadedListener listener) {
         ioExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
                     final List<SectionItem> sections = new ArrayList<>();
 
-                    if (tabType == 6) { // Yêu thích
-                        List<MatchItem> favs = FavoritesManager.getInstance(context).getFavorites();
-                        if (favs != null && !favs.isEmpty()) {
+                    if (tabType == 6) { // Yêu thích + Xem gần đây
+                        List<MatchItem> favs = filterBySport(
+                                FavoritesManager.getInstance(context).getFavorites(), sportFilter);
+                        if (!favs.isEmpty()) {
                             sections.add(new SectionItem("⭐ TRẬN ĐẤU YÊU THÍCH", favs));
+                        }
+                        List<MatchItem> recents = filterBySport(
+                                AppPreferences.getInstance(context).getRecentMatches(), sportFilter);
+                        if (!recents.isEmpty()) {
+                            sections.add(new SectionItem("🕘 XEM GẦN ĐÂY", recents));
                         }
                         deliverSections(listener, sections);
                         return;
                     }
 
                     final String[] lastError = new String[]{""};
-                    Map<String, List<MatchItem>> grouped = getOrFetchGrouped(context, forceRefresh, lastError);
-                    if (grouped.isEmpty()) {
+                    Map<String, List<MatchItem>> rawGrouped = getOrFetchGrouped(context, forceRefresh, lastError);
+                    if (rawGrouped.isEmpty()) {
                         if (!lastError[0].isEmpty()) {
                             final String err = lastError[0];
                             mainHandler.post(new Runnable() {
@@ -153,7 +217,10 @@ public class FootballManager {
                         return;
                     }
 
-                    if (tabType == 1) { // Trực tiếp: chỉ lấy trận đang LIVE, nhóm có nhiều trận LIVE lên đầu
+                    // Apply optional sport filter cleanly in-memory
+                    Map<String, List<MatchItem>> grouped = applySportFilterToGroups(rawGrouped, sportFilter);
+
+                    if (tabType == 1) { // Trực tiếp: chỉ lấy trận đang LIVE, nhóm nhiều trận LIVE lên đầu
                         List<Map.Entry<String, List<MatchItem>>> liveGroups = new ArrayList<>();
                         for (Map.Entry<String, List<MatchItem>> entry : grouped.entrySet()) {
                             List<MatchItem> liveItems = filterByLive(entry.getValue(), true);
@@ -170,7 +237,7 @@ public class FootballManager {
                         for (Map.Entry<String, List<MatchItem>> entry : liveGroups) {
                             sections.add(new SectionItem("🔴 " + entry.getKey() + " • Trực tiếp", entry.getValue()));
                         }
-                    } else { // Bóng đá: Spotlight ĐANG TRỰC TIẾP lên đầu + các nhóm ưu tiên có trận LIVE
+                    } else { // Trang chủ: Spotlight ĐANG TRỰC TIẾP + các nhóm ưu tiên có trận LIVE
                         List<MatchItem> spotlightLive = buildSpotlightLive(grouped);
                         if (!spotlightLive.isEmpty()) {
                             sections.add(new SectionItem("🔴 ĐANG TRỰC TIẾP", spotlightLive));
@@ -208,13 +275,43 @@ public class FootballManager {
                         @Override
                         public void run() {
                             if (listener != null) {
-                                listener.onError("Không thể tải dữ liệu bóng đá. Vui lòng thử lại.");
+                                listener.onError("Không thể tải dữ liệu thể thao. Vui lòng thử lại.");
                             }
                         }
                     });
                 }
             }
         });
+    }
+
+    private static Map<String, List<MatchItem>> applySportFilterToGroups(
+            Map<String, List<MatchItem>> source, @Nullable String sportFilter) {
+        if (sportFilter == null || sportFilter.isEmpty() || "all".equalsIgnoreCase(sportFilter)) {
+            return source;
+        }
+        Map<String, List<MatchItem>> filtered = new LinkedHashMap<>();
+        for (Map.Entry<String, List<MatchItem>> entry : source.entrySet()) {
+            List<MatchItem> matches = filterBySport(entry.getValue(), sportFilter);
+            if (!matches.isEmpty()) {
+                filtered.put(entry.getKey(), matches);
+            }
+        }
+        return filtered;
+    }
+
+    private static List<MatchItem> filterBySport(@Nullable List<MatchItem> items, @Nullable String sportFilter) {
+        List<MatchItem> out = new ArrayList<>();
+        if (items == null) return out;
+        if (sportFilter == null || sportFilter.isEmpty() || "all".equalsIgnoreCase(sportFilter)) {
+            out.addAll(items);
+            return out;
+        }
+        for (MatchItem item : items) {
+            if (sportFilter.equalsIgnoreCase(item.getSportType())) {
+                out.add(item);
+            }
+        }
+        return out;
     }
 
     private Map<String, List<MatchItem>> getOrFetchGrouped(Context context, boolean forceRefresh, String[] lastError) {
@@ -225,7 +322,7 @@ public class FootballManager {
             }
         }
 
-        Map<String, List<MatchItem>> fresh = fetchFootballM3uGroups(context, lastError);
+        Map<String, List<MatchItem>> fresh = fetchFootballM3uGroups(context, forceRefresh, lastError);
         if (!fresh.isEmpty()) {
             List<MatchItem> flat = new ArrayList<>();
             for (List<MatchItem> items : fresh.values()) {
@@ -239,13 +336,146 @@ public class FootballManager {
             return fresh;
         }
 
-        // If forceRefresh failed due to transient network error, fall back to last in-memory cache if available
         synchronized (cacheLock) {
             if (!cachedGrouped.isEmpty()) {
                 return cachedGrouped;
             }
         }
         return fresh;
+    }
+
+    private List<PlaylistSourceConfig> resolvePlaylistSources(@Nullable Context context, boolean forceRefresh) {
+        List<PlaylistSourceConfig> resolved = null;
+        long now = System.currentTimeMillis();
+        synchronized (cacheLock) {
+            if (!forceRefresh && cachedRemoteSources != null && !cachedRemoteSources.isEmpty()
+                    && (now - lastSourcesFetchMillis) < SOURCES_TTL_MS) {
+                resolved = new ArrayList<>(cachedRemoteSources);
+            }
+        }
+
+        if (resolved == null) {
+            if (isNetworkConnected(context)) {
+                String remoteJson = fetchRemoteSourcesJson();
+                if (remoteJson != null) {
+                    List<PlaylistSourceConfig> parsed = parseSourcesJson(remoteJson);
+                    if (!parsed.isEmpty()) {
+                        resolved = parsed;
+                        saveTextFile(context, SOURCES_CACHE_FILE, remoteJson);
+                        activeSourcesSummary = "GitHub Động (" + parsed.size() + " nguồn)";
+                    }
+                }
+            }
+            if (resolved == null && context != null) {
+                String cachedJson = loadTextFile(context, SOURCES_CACHE_FILE);
+                if (cachedJson != null) {
+                    List<PlaylistSourceConfig> parsed = parseSourcesJson(cachedJson);
+                    if (!parsed.isEmpty()) {
+                        resolved = parsed;
+                        activeSourcesSummary = "Cache Động (" + parsed.size() + " nguồn)";
+                    }
+                }
+            }
+            if (resolved == null || resolved.isEmpty()) {
+                resolved = getDefaultSources();
+                activeSourcesSummary = "Mặc định (" + resolved.size() + " nguồn)";
+            }
+            synchronized (cacheLock) {
+                cachedRemoteSources = new ArrayList<>(resolved);
+                lastSourcesFetchMillis = System.currentTimeMillis();
+            }
+        }
+
+        // Append user's optional Custom M3U URL from Settings
+        if (context != null) {
+            String customUrl = AppPreferences.getInstance(context).getCustomM3uUrl();
+            if (customUrl.startsWith("http://") || customUrl.startsWith("https://")) {
+                List<PlaylistSourceConfig> withCustom = new ArrayList<>(resolved);
+                withCustom.add(new PlaylistSourceConfig("Nguồn Cá Nhân", Collections.singletonList(customUrl)));
+                return withCustom;
+            }
+        }
+        return resolved;
+    }
+
+    @Nullable
+    private String fetchRemoteSourcesJson() {
+        String[] endpoints = new String[]{
+                REMOTE_SOURCES_RAW_URL + "?t=" + System.currentTimeMillis(),
+                REMOTE_SOURCES_CDN_URL
+        };
+        for (String url : endpoints) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    OkHttpClient base = (attempt == 0)
+                            ? ApiClient.getSecureOkHttpClient()
+                            : ApiClient.getSecureFallbackOkHttpClient();
+                    OkHttpClient client = base.newBuilder()
+                            .connectTimeout(5, TimeUnit.SECONDS)
+                            .readTimeout(7, TimeUnit.SECONDS)
+                            .build();
+                    Request req = new Request.Builder()
+                            .url(url)
+                            .header("User-Agent", UA_CHROME)
+                            .header("Cache-Control", "no-cache")
+                            .build();
+                    try (Response resp = client.newCall(req).execute()) {
+                        if (resp.isSuccessful() && resp.body() != null) {
+                            String body = resp.body().string();
+                            if (body != null && body.contains("\"sources\"")) {
+                                return body;
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Remote sources.json fetch failed (" + url + "): " + e.getMessage());
+                }
+            }
+        }
+        return null;
+    }
+
+    @NonNull
+    public static List<PlaylistSourceConfig> getDefaultSources() {
+        List<PlaylistSourceConfig> defaults = new ArrayList<>();
+        defaults.add(new PlaylistSourceConfig("thethao9",
+                Arrays.asList("http://9.thethao9.workers.dev/", "https://9.thethao9.workers.dev/")));
+        defaults.add(new PlaylistSourceConfig("thtt.pages.dev",
+                Arrays.asList("https://thtt.pages.dev/tttt.m3u", "http://thtt.pages.dev/tttt.m3u")));
+        return defaults;
+    }
+
+    @NonNull
+    public static List<PlaylistSourceConfig> parseSourcesJson(@Nullable String jsonText) {
+        List<PlaylistSourceConfig> result = new ArrayList<>();
+        if (jsonText == null || jsonText.trim().isEmpty()) {
+            return result;
+        }
+        try {
+            JSONObject root = new JSONObject(jsonText.trim());
+            JSONArray arr = root.optJSONArray("sources");
+            if (arr == null) return result;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String label = item.optString("label", "Nguồn " + (i + 1)).trim();
+                JSONArray urlsArr = item.optJSONArray("urls");
+                List<String> urls = new ArrayList<>();
+                if (urlsArr != null) {
+                    for (int j = 0; j < urlsArr.length(); j++) {
+                        String u = urlsArr.optString(j, "").trim();
+                        if (u.startsWith("http://") || u.startsWith("https://")) {
+                            urls.add(u);
+                        }
+                    }
+                }
+                if (!urls.isEmpty()) {
+                    result.add(new PlaylistSourceConfig(label, urls));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
     }
 
     private List<MatchItem> buildSpotlightLive(Map<String, List<MatchItem>> grouped) {
@@ -298,19 +528,72 @@ public class FootballManager {
         return rankStreamUrl(first.getUrl(), first.getLabel());
     }
 
-    private static int rankStreamUrl(String url, String hintText) {
+    public static int rankStreamUrl(@Nullable String url, @Nullable String hintText) {
         String u = url != null ? url.toLowerCase(Locale.ROOT) : "";
         String h = hintText != null ? hintText.toLowerCase(Locale.ROOT) : "";
-        if (u.contains("pull1.digitalcdn.net") || u.contains("127.0.0.1") || u.contains("localhost")) {
+        if (u.contains("pull1.digitalcdn.net") || u.contains("://127.0.0.1") || u.contains("://localhost")) {
             return 4;
         }
         boolean isHls = u.contains(".m3u8") || u.contains("m3u8");
         boolean isFlv = u.contains(".flv");
-        boolean isGeo = h.contains("[geo]");
+        boolean isGeo = h.contains("[geo]") || h.contains("geo");
         if (isHls && !isGeo) return 0;
         if (isHls) return 1;
         if (!isFlv) return 2;
         return 3;
+    }
+
+    public static String detectSportType(@Nullable String rawName, @Nullable String group) {
+        String name = rawName != null ? rawName : "";
+        String lower = name.toLowerCase(Locale.ROOT);
+        String grpLower = group != null ? group.toLowerCase(Locale.ROOT) : "";
+        if (name.contains("🏀") || lower.contains("nba") || lower.contains("bóng rổ") || grpLower.contains("bóng rổ")) {
+            return MatchItem.SPORT_BASKETBALL;
+        }
+        if (name.contains("🏐") || lower.contains("bóng chuyền") || lower.contains("volleyball")) {
+            return MatchItem.SPORT_VOLLEYBALL;
+        }
+        if (name.contains("🎮") || lower.contains("esport") || lower.contains("e-sport")
+                || lower.contains("lol ") || lower.contains("dota") || lower.contains("valorant")) {
+            return MatchItem.SPORT_ESPORTS;
+        }
+        if (name.contains("⚾") || name.contains("🎾") || name.contains("🏸")
+                || lower.contains("tennis") || lower.contains("cầu lông")) {
+            return MatchItem.SPORT_OTHER;
+        }
+        return MatchItem.SPORT_FOOTBALL;
+    }
+
+    public static long parseMatchStartMillis(@Nullable String timeStr, long nowMs) {
+        if (timeStr == null || !timeStr.contains(" ")) {
+            return 0L;
+        }
+        try {
+            SimpleDateFormat parseDt = new SimpleDateFormat("HH:mm dd/MM yyyy", Locale.US);
+            String currentYear = new SimpleDateFormat("yyyy", Locale.US).format(new Date(nowMs));
+            Date d = parseDt.parse(timeStr.trim() + " " + currentYear);
+            if (d == null) return 0L;
+            long parsedMs = d.getTime();
+            long diff = parsedMs - nowMs;
+            if (diff < -HALF_YEAR_MS) {
+                Calendar cal = Calendar.getInstance();
+                cal.setTimeInMillis(parsedMs);
+                cal.add(Calendar.YEAR, 1);
+                parsedMs = cal.getTimeInMillis();
+            } else if (diff > HALF_YEAR_MS) {
+                Calendar cal = Calendar.getInstance();
+                cal.setTimeInMillis(parsedMs);
+                cal.add(Calendar.YEAR, -1);
+                parsedMs = cal.getTimeInMillis();
+            }
+            return parsedMs;
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    public static boolean isStaleLive(long startMs, long nowMs) {
+        return startMs > 0L && (nowMs - startMs) > STALE_LIVE_THRESHOLD_MS;
     }
 
     private static boolean isKnownLoopbackUrl(String url) {
@@ -340,18 +623,22 @@ public class FootballManager {
         return true;
     }
 
-    private Map<String, List<MatchItem>> fetchFootballM3uGroups(final Context context, final String[] lastError) {
+    private Map<String, List<MatchItem>> fetchFootballM3uGroups(final Context context,
+                                                                final boolean forceRefresh,
+                                                                final String[] lastError) {
+        final List<PlaylistSourceConfig> sourceConfigs = resolvePlaylistSources(context, forceRefresh);
+        final int sourceCount = sourceConfigs.size();
         final Map<String, List<MatchItem>> grouped = new LinkedHashMap<>();
         final Map<String, MatchItem> matchByGroupAndTitle = new HashMap<>();
         final Map<String, List<StreamSource>> crossSourcePool = new HashMap<>();
         final Map<MatchItem, String> itemToPoolKey = new HashMap<>();
         final Set<String> seenUrls = new HashSet<>();
-        final String[] rawPlaylists = new String[FOOTBALL_M3U_CANDIDATES.length];
+        final String[] rawPlaylists = new String[sourceCount];
         final boolean online = isNetworkConnected(context);
 
+        boolean hasAnyCache = false;
         if (!online && context != null) {
-            boolean hasAnyCache = false;
-            for (int i = 0; i < FOOTBALL_M3U_CANDIDATES.length; i++) {
+            for (int i = 0; i < sourceCount; i++) {
                 String cached = loadCachedPlaylist(context, "pl_" + i);
                 if (cached != null && cached.contains("#EXTINF")) {
                     rawPlaylists[i] = cached;
@@ -363,11 +650,11 @@ public class FootballManager {
             }
         }
 
-        if (online || (rawPlaylists[0] == null && rawPlaylists[1] == null)) {
-            final CountDownLatch latch = new CountDownLatch(FOOTBALL_M3U_CANDIDATES.length);
-            for (int i = 0; i < FOOTBALL_M3U_CANDIDATES.length; i++) {
+        if (online || !hasAnyCache) {
+            final CountDownLatch latch = new CountDownLatch(sourceCount);
+            for (int i = 0; i < sourceCount; i++) {
                 final int idx = i;
-                final String[] candidates = FOOTBALL_M3U_CANDIDATES[i];
+                final List<String> candidates = sourceConfigs.get(i).urls;
                 ioExecutor.execute(new Runnable() {
                     @Override
                     public void run() {
@@ -402,15 +689,13 @@ public class FootballManager {
         }
 
         Pattern timeDatePattern = Pattern.compile("(\\d{1,2}:\\d{2}(?:\\s+\\d{1,2}/\\d{1,2})?)");
-        SimpleDateFormat parseDt = new SimpleDateFormat("HH:mm dd/MM yyyy", Locale.getDefault());
         long nowMs = System.currentTimeMillis();
-        String currentYear = new SimpleDateFormat("yyyy", Locale.getDefault()).format(new Date(nowMs));
 
-        for (int i = 0; i < rawPlaylists.length; i++) {
+        for (int i = 0; i < sourceCount; i++) {
             String m3u = rawPlaylists[i];
-            rawPlaylists[i] = null; // Release raw string reference immediately for 1GB RAM GC
+            rawPlaylists[i] = null;
             if (m3u == null || m3u.isEmpty()) continue;
-            String sourceLabel = FOOTBALL_SOURCE_LABELS[i];
+            String sourceLabel = sourceConfigs.get(i).label;
 
             List<Channel> channels = M3uParser.parse(m3u);
             m3u = null;
@@ -425,38 +710,17 @@ public class FootballManager {
                 String rawName = ch.getName() != null ? ch.getName().trim() : "";
                 boolean isLive = rawName.contains("🟢") || rawName.contains("🔴")
                         || rawName.toUpperCase(Locale.ROOT).contains("LIVE");
+                String sportType = detectSportType(rawName, grp);
 
                 String timeStr = isLive ? "LIVE" : "00:00";
-                long startMs = 0;
+                long startMs = 0L;
                 Matcher tm = timeDatePattern.matcher(rawName);
                 if (tm.find()) {
                     timeStr = tm.group(1).trim();
-                    if (timeStr.contains(" ")) {
-                        try {
-                            Date d = parseDt.parse(timeStr + " " + currentYear);
-                            if (d != null) {
-                                long parsedMs = d.getTime();
-                                long diff = parsedMs - nowMs;
-                                if (diff < -HALF_YEAR_MS) {
-                                    Calendar cal = Calendar.getInstance();
-                                    cal.setTimeInMillis(parsedMs);
-                                    cal.add(Calendar.YEAR, 1);
-                                    parsedMs = cal.getTimeInMillis();
-                                } else if (diff > HALF_YEAR_MS) {
-                                    Calendar cal = Calendar.getInstance();
-                                    cal.setTimeInMillis(parsedMs);
-                                    cal.add(Calendar.YEAR, -1);
-                                    parsedMs = cal.getTimeInMillis();
-                                }
-                                startMs = parsedMs;
-                            }
-                        } catch (Exception ignored) {
-                        }
-                    }
+                    startMs = parseMatchStartMillis(timeStr, nowMs);
                 }
 
-                // Demote stale LIVE entries older than 3 days (e.g. old dead 404 channels left in M3U)
-                if (isLive && startMs > 0 && (nowMs - startMs) > STALE_LIVE_THRESHOLD_MS) {
+                if (isLive && isStaleLive(startMs, nowMs)) {
                     isLive = false;
                 }
                 boolean isUpcomingSoon = !isLive && rawName.contains("🟡");
@@ -478,7 +742,6 @@ public class FootballManager {
                 String fmtTag = (isHls ? "HLS" : (streamUrl.toLowerCase(Locale.ROOT).contains(".flv") ? "FLV" : "Stream"))
                         + (isGeo ? " • GEO" : "");
 
-                // Pool across all BLV sources for the same match so every card has working fallbacks
                 String matchPoolKey = normalizePoolKey(baseTitle);
                 if (!matchPoolKey.isEmpty() && !isKnownLoopbackUrl(streamUrl)) {
                     List<StreamSource> pool = crossSourcePool.get(matchPoolKey);
@@ -534,6 +797,7 @@ public class FootballManager {
                         grp
                 );
                 item.setUpcomingSoon(isUpcomingSoon);
+                item.setSportType(sportType);
                 item.setSourceProvider("football_m3u");
                 item.setPosterUrl(ch.getLogoUrl());
                 item.setReferer(ch.getReferer());
@@ -553,7 +817,6 @@ public class FootballManager {
             }
         }
 
-        // Rank cross-source pools (clean HLS first, GEO/FLV later)
         Comparator<StreamSource> sourceRankComparator = new Comparator<StreamSource>() {
             @Override
             public int compare(StreamSource a, StreamSource b) {
@@ -566,7 +829,6 @@ public class FootballManager {
             Collections.sort(pool, sourceRankComparator);
         }
 
-        // Append up to 4 cross-BLV backup servers, rank each card's servers (HLS first, demote FLV/loopback), and sort chronologically
         for (List<MatchItem> list : grouped.values()) {
             for (MatchItem item : list) {
                 String pKey = itemToPoolKey.get(item);
@@ -606,19 +868,15 @@ public class FootballManager {
     }
 
     private String downloadPlaylist(String urlStr, String[] lastError) {
-        // 1. Try OkHttp (SmartDns + Anycast fallback, 4s connect per IP so multi-IP stays fast)
         String firstOkBody = executeOkHttp(urlStr, false, lastError);
         if (firstOkBody != null) {
             return firstOkBody;
         }
-
-        // 2. Retry OkHttp bypassing any broken TV system Wi-Fi HTTP proxy
         String noProxyBody = executeOkHttp(urlStr, true, lastError);
         if (noProxyBody != null) {
             return noProxyBody;
         }
 
-        // 3. Fallback to HttpURLConnection (NO_PROXY)
         HttpURLConnection conn = null;
         try {
             URL url = new URL(urlStr);
@@ -710,9 +968,17 @@ public class FootballManager {
     }
 
     private void saveCachedPlaylist(Context context, String key, String content) {
+        saveTextFile(context, CACHE_FILE_PREFIX + key + ".m3u", content);
+    }
+
+    private String loadCachedPlaylist(Context context, String key) {
+        return loadTextFile(context, CACHE_FILE_PREFIX + key + ".m3u");
+    }
+
+    private void saveTextFile(@Nullable Context context, String fileName, String content) {
         if (context == null || content == null || content.isEmpty()) return;
         try {
-            File file = new File(context.getApplicationContext().getCacheDir(), CACHE_FILE_PREFIX + key + ".m3u");
+            File file = new File(context.getApplicationContext().getCacheDir(), fileName);
             try (FileOutputStream fos = new FileOutputStream(file)) {
                 fos.write(content.getBytes("UTF-8"));
             }
@@ -720,10 +986,11 @@ public class FootballManager {
         }
     }
 
-    private String loadCachedPlaylist(Context context, String key) {
+    @Nullable
+    private String loadTextFile(@Nullable Context context, String fileName) {
         if (context == null) return null;
         try {
-            File file = new File(context.getApplicationContext().getCacheDir(), CACHE_FILE_PREFIX + key + ".m3u");
+            File file = new File(context.getApplicationContext().getCacheDir(), fileName);
             if (!file.exists() || file.length() <= 0) return null;
             try (FileInputStream fis = new FileInputStream(file)) {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -780,9 +1047,6 @@ public class FootballManager {
         });
     }
 
-    // =========================================================================
-    // Stream resolution & Search
-    // =========================================================================
     public void resolveItemStreams(MatchItem item, final OnStreamSourcesResolvedListener listener) {
         if (item != null && !item.getStreamSources().isEmpty()) {
             final List<StreamSource> sources = new ArrayList<>(item.getStreamSources());
