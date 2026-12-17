@@ -32,6 +32,11 @@ public class AppUpdaterTest {
         assertEquals("abcdef0123456789", info.sha256);
         assertTrue(info.isNewerThan(30, "1.7.1-Android4.4"));
         assertFalse(info.isNewerThan(35, "2.0.0-Android4.4"));
+
+        // Verify UTF-8 BOM resilience
+        AppUpdater.UpdateInfo bomInfo = AppUpdater.parseVersionJson("\uFEFF" + json);
+        assertNotNull(bomInfo);
+        assertEquals(35, bomInfo.versionCode);
     }
 
     @Test

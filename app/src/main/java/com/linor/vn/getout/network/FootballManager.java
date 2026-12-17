@@ -452,7 +452,11 @@ public class FootballManager {
             return result;
         }
         try {
-            JSONObject root = new JSONObject(jsonText.trim());
+            String clean = jsonText.trim();
+            if (clean.startsWith("\uFEFF")) {
+                clean = clean.substring(1).trim();
+            }
+            JSONObject root = new JSONObject(clean);
             JSONArray arr = root.optJSONArray("sources");
             if (arr == null) return result;
             for (int i = 0; i < arr.length(); i++) {

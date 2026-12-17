@@ -400,7 +400,11 @@ public final class AppUpdater {
             return null;
         }
         try {
-            JSONObject obj = new JSONObject(jsonText.trim());
+            String clean = jsonText.trim();
+            if (clean.startsWith("\uFEFF")) {
+                clean = clean.substring(1).trim();
+            }
+            JSONObject obj = new JSONObject(clean);
             int versionCode = obj.optInt("versionCode", -1);
             String versionName = obj.optString("versionName", "").trim();
             String apkUrl = obj.optString("apkUrl", "").trim();

@@ -15,14 +15,23 @@ import java.net.UnknownHostException;
 import java.security.KeyManagementException;
 import java.security.KeyStore;
 import java.security.NoSuchAlgorithmException;
+import java.security.cert.CertPath;
+import java.security.cert.CertPathValidator;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
+import java.security.cert.CertificateNotYetValidException;
+import java.security.cert.PKIXParameters;
+import java.security.cert.TrustAnchor;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.SSLContext;
@@ -39,9 +48,10 @@ import okhttp3.OkHttpClient;
 /**
  * Conscrypt-backed TLS 1.3/1.2 socket factory for Android 4.4 KitKat+.
  * - enableTls12(): relaxed trust for third-party IPTV/live streaming CDNs.
- * - enableVerifiedTls12(): strict certificate chain & hostname verification using
- *   Android system Root CAs + bundled modern Root CAs (ISRG Root X1, Sectigo E46/R46, DigiCert G2...)
- *   so GitHub OTA updates & remote configs verify securely even on 2013 Android 4.4 KitKat devices.
+ * - enableVerifiedTls12(): strict cryptographic certificate chain & hostname verification using
+ *   Android system Root CAs + bundled modern Root CAs (ISRG Root X1, Sectigo E46/R46, DigiCert G2...).
+ *   Also tolerates Android TV box wall-clock drift (e.g. dead CMOS battery / unsynced NTP) by
+ *   validating the full PKIX signature chain against the bundled Root CAs at the leaf's validity window.
  */
 public class TLSSocketFactory extends SSLSocketFactory {
     private static final String TAG = "GetOutTLS";
@@ -103,8 +113,8 @@ public class TLSSocketFactory extends SSLSocketFactory {
 
     /**
      * Strict verified TLS 1.3/1.2 for GitHub OTA updates (version.json, sources.json, Release APK).
-     * Validates certificate chain against both Android system CAs and bundled modern Root CAs
-     * while preserving OkHttp's default strict hostname verifier (no TrustAll, no cleartext).
+     * Validates cryptographic chain against System CAs and bundled modern Root CAs while preserving
+     * OkHttp's strict default hostname verifier (no TrustAll, no cleartext).
      */
     public static OkHttpClient.Builder enableVerifiedTls12(OkHttpClient.Builder client, @Nullable Context context) {
         try {
@@ -134,11 +144,19 @@ public class TLSSocketFactory extends SSLSocketFactory {
 
     private static X509TrustManager buildVerifiedTrustManager(@Nullable Context context) throws Exception {
         final X509TrustManager systemTm = createTrustManagerForKeyStore(null);
-        final X509TrustManager bundledTm = loadBundledRootCaTrustManager(context);
-        if (bundledTm == null) {
+        final List<X509Certificate> bundledCerts = loadBundledRootCaCerts(context);
+        if (bundledCerts.isEmpty()) {
             return systemTm;
         }
-        return new CompositeX509TrustManager(systemTm, bundledTm);
+        KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+        ks.load(null, null);
+        int idx = 0;
+        for (X509Certificate cert : bundledCerts) {
+            ks.setCertificateEntry("ota_ca_" + (idx++), cert);
+        }
+        X509TrustManager bundledTm = createTrustManagerForKeyStore(ks);
+        Log.i(TAG, "Loaded " + bundledCerts.size() + " bundled OTA Root CAs for verified HTTPS on Android 4.4+");
+        return new CompositeX509TrustManager(systemTm, bundledTm, bundledCerts);
     }
 
     private static X509TrustManager createTrustManagerForKeyStore(@Nullable KeyStore keyStore) throws Exception {
@@ -152,39 +170,42 @@ public class TLSSocketFactory extends SSLSocketFactory {
         throw new IllegalStateException("No X509TrustManager found");
     }
 
-    @Nullable
-    private static X509TrustManager loadBundledRootCaTrustManager(@Nullable Context context) {
+    private static List<X509Certificate> loadBundledRootCaCerts(@Nullable Context context) {
+        List<X509Certificate> result = new ArrayList<>();
         if (context == null) {
-            return null;
+            return result;
         }
         try (InputStream is = context.getApplicationContext().getResources().openRawResource(R.raw.ota_root_cas)) {
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
             Collection<? extends Certificate> certs = cf.generateCertificates(is);
-            if (certs == null || certs.isEmpty()) {
-                return null;
+            if (certs != null) {
+                for (Certificate cert : certs) {
+                    if (cert instanceof X509Certificate) {
+                        result.add((X509Certificate) cert);
+                    }
+                }
             }
-            KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
-            ks.load(null, null);
-            int idx = 0;
-            for (Certificate cert : certs) {
-                ks.setCertificateEntry("ota_ca_" + (idx++), cert);
-            }
-            Log.i(TAG, "Loaded " + idx + " bundled OTA Root CAs for verified HTTPS on Android 4.4+");
-            return createTrustManagerForKeyStore(ks);
         } catch (Throwable t) {
             Log.w(TAG, "Failed to load bundled OTA Root CAs: " + t.getMessage());
-            return null;
         }
+        return result;
     }
 
     private static final class CompositeX509TrustManager implements X509TrustManager {
         private final X509TrustManager primary;
         private final X509TrustManager secondary;
+        private final Set<TrustAnchor> bundledAnchors;
         private final X509Certificate[] mergedIssuers;
 
-        CompositeX509TrustManager(X509TrustManager primary, X509TrustManager secondary) {
+        CompositeX509TrustManager(X509TrustManager primary,
+                                  X509TrustManager secondary,
+                                  List<X509Certificate> bundledCerts) {
             this.primary = primary;
             this.secondary = secondary;
+            this.bundledAnchors = new HashSet<>();
+            for (X509Certificate cert : bundledCerts) {
+                this.bundledAnchors.add(new TrustAnchor(cert, null));
+            }
             List<X509Certificate> issuers = new ArrayList<>();
             if (primary.getAcceptedIssuers() != null) {
                 issuers.addAll(Arrays.asList(primary.getAcceptedIssuers()));
@@ -208,8 +229,26 @@ public class TLSSocketFactory extends SSLSocketFactory {
         public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
             try {
                 primary.checkServerTrusted(chain, authType);
-            } catch (CertificateException firstErr) {
+                return;
+            } catch (CertificateException ignoredPrimary) {
+            }
+
+            try {
                 secondary.checkServerTrusted(chain, authType);
+                return;
+            } catch (CertificateException secondaryErr) {
+                // On Android TV 4.4 boxes with drifted wall clocks (unsynced NTP / dead CMOS battery),
+                // certificates can fail with NotYetValid/Expired even when cryptographically valid under our pinned Root CAs.
+                if (chain != null && chain.length > 0 && isClockDriftException(secondaryErr)) {
+                    try {
+                        verifyPkixChainAtLeafValidity(chain, bundledAnchors);
+                        Log.w(TAG, "Device clock drift detected; verified cryptographic PKIX chain against bundled Root CAs");
+                        return;
+                    } catch (Exception pkixErr) {
+                        Log.e(TAG, "Clock-drift PKIX verification rejected untrusted chain: " + pkixErr.getMessage());
+                    }
+                }
+                throw secondaryErr;
             }
         }
 
@@ -217,6 +256,51 @@ public class TLSSocketFactory extends SSLSocketFactory {
         public X509Certificate[] getAcceptedIssuers() {
             return mergedIssuers.clone();
         }
+    }
+
+    /**
+     * Verifies full cryptographic X.509 PKIX signature chain against pinned TrustAnchors at a timestamp
+     * inside the leaf certificate's own validity window (protects against untrusted/MITM certs even if TV clock is off).
+     */
+    static void verifyPkixChainAtLeafValidity(X509Certificate[] chain, Set<TrustAnchor> anchors) throws Exception {
+        if (chain == null || chain.length == 0 || anchors == null || anchors.isEmpty()) {
+            throw new CertificateException("Empty certificate chain or trust anchors");
+        }
+        Date leafStart = chain[0].getNotBefore();
+        Date leafEnd = chain[0].getNotAfter();
+        if (leafStart == null || leafEnd == null || leafEnd.before(leafStart)) {
+            throw new CertificateException("Malformed leaf certificate validity window");
+        }
+        long midMillis = leafStart.getTime() + ((leafEnd.getTime() - leafStart.getTime()) / 2L);
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        CertPath certPath = cf.generateCertPath(Arrays.asList(chain));
+        PKIXParameters params = new PKIXParameters(anchors);
+        params.setRevocationEnabled(false);
+        params.setDate(new Date(midMillis));
+        CertPathValidator validator = CertPathValidator.getInstance("PKIX");
+        validator.validate(certPath, params);
+    }
+
+    private static boolean isClockDriftException(Throwable err) {
+        Throwable cur = err;
+        int depth = 0;
+        while (cur != null && depth < 10) {
+            if (cur instanceof CertificateNotYetValidException || cur instanceof CertificateExpiredException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("not yet valid") || lower.contains("not valid until")
+                        || lower.contains("expired") || lower.contains("timestamp")) {
+                    return true;
+                }
+            }
+            if (cur.getCause() == cur) break;
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
     }
 
     @Override
