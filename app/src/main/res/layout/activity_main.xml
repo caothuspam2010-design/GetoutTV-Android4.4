@@ -19,8 +19,6 @@
         android:id="@+id/browseContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:clipChildren="false"
-        android:clipToPadding="false"
         android:orientation="vertical">
 
         <!-- Top Header & Navigation Pills Bar -->
@@ -275,17 +273,18 @@
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
-            android:clipChildren="false"
-            android:clipToPadding="false">
+            android:clipChildren="true"
+            android:clipToPadding="true">
 
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/rvSections"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:clipChildren="false"
+                android:clipChildren="true"
                 android:clipToPadding="false"
                 android:descendantFocusability="afterDescendants"
                 android:nextFocusUp="@+id/chipSportAll"
+                android:paddingTop="4dp"
                 android:paddingBottom="16dp" />
 
             <!-- Loading Pill -->

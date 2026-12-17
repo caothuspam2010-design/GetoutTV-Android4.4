@@ -2,7 +2,7 @@
     "versionCode":  35,
     "versionName":  "2.0.0-Android4.4",
     "apkUrl":  "https://github.com/caothuspam2010-design/GetoutTV-Android4.4/releases/download/v2.0.0/GetOutTV-v2.0.0-Android4.4.apk",
-    "sha256":  "4adff5d9c549b3ae62e105cdb31aabe5a80239af1c82d14835f6def709f77287",
+    "sha256":  "37a35b4393fde6705b6fb690b2b5b5fa4615aa45683ce6e3af1b73634883abfc",
     "changelog":  "- Player Pro: Drawer chọn trận nhanh ngay khi đang xem, đổi tỉ lệ màn hình (FIT/FILL/ZOOM) \u0026 chọn chất lượng (Auto/1080p/720p/480p/360p)\n- Lọc môn thể thao (Bóng đá, Bóng rổ, Bóng chuyền, eSports) \u0026 lịch sử Xem gần đây\n- Nguồn kênh động từ GitHub (sources.json) + hỗ trợ gắn link M3U cá nhân + Smart Failover 5 phút\n- Bảo mật OTA chuẩn HTTPS (tích hợp 8 Root CA cho Android 4.4 + chống lệch đồng hồ TV) + kiểm tra SHA-256 APK\n- Tái cấu trúc gọn mã nguồn, bật shrinkResources giảm dung lượng APK và bổ sung Unit Test + GitHub Actions CI",
     "forceUpdate":  false
 }
