@@ -49,7 +49,8 @@ try {
         forceUpdate = [bool]$ForceUpdate
     }
     $verJson = $verObj | ConvertTo-Json -Depth 4
-    Set-Content -Path (Join-Path $Root "version.json") -Value $verJson -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $Root "version.json"), $verJson + "`n", $utf8NoBom)
 
     # 4. Commit & push main
     git add app/build.gradle app/src/main/res/layout/activity_main.xml version.json sources.json
